@@ -399,6 +399,29 @@ class SimResult:
     # H_boundary.grad is the gradient the truncation discarded.
     H_boundary: Optional[torch.Tensor] = None
     _H_prev_fine: Optional[torch.Tensor] = None
+    # Window-mean SMB the dynamics consumed over each requested (t0, t1)
+    # (`simulate(smb_windows=...)`), on the run's level; see `smb_window_mean`.
+    smb_windows: dict = field(default_factory=dict)
+    _smb_window_fine: dict = field(default_factory=dict)
+
+    def smb_window_mean(self, t0: float, t1: float, space: str = "fine",
+                        atol: float = 1e-6) -> torch.Tensor:
+        """dt-weighted mean over (t0, t1] of the level-restricted SMB each
+        step fed the dynamics, so that with the two-snapshot thickness rate
+        `smb_window_mean - (H(t1) - H(t0)) / (t1 - t0)` is the model's
+        window-mean flux divergence on its own grid. "fine" prolongs it the
+        way `H_fine` is prolonged (lazily, cached)."""
+        for key, smb in self.smb_windows.items():
+            if abs(key[0] - t0) <= atol and abs(key[1] - t1) <= atol:
+                if space == "coarse":
+                    return smb
+                if key not in self._smb_window_fine:
+                    self._smb_window_fine[key] = differentiable_prolongation(
+                        smb, self.final.level, grid_entity="cell")
+                return self._smb_window_fine[key]
+        raise KeyError(
+            f"no window-mean SMB recorded for ({t0}, {t1}); available: "
+            f"{sorted(self.smb_windows)} - was it passed via smb_windows?")
 
     def at(self, t: float, atol: float = 1e-6) -> ModelState:
         """State snapshot at time `t` (approximate float match)."""
@@ -498,6 +521,7 @@ def simulate(
     time_writer=None,
     ocean_forcing=None,
     dt_schedule=(),
+    smb_windows: Sequence = (),
     yearly_climate=None,
     interannual_sigma: Optional[float] = None,
     interannual_nodes: int = 3,
@@ -597,6 +621,11 @@ def simulate(
 
     states: dict = {}
     volumes: dict = {}
+    # Window-mean SMB accumulators (SimResult.smb_window_mean): both ends of a
+    # window must be step boundaries, i.e. recorded times.
+    smb_windows = [(float(a), float(b)) for a, b in smb_windows]
+    smb_sums = {w: None for w in smb_windows}
+    smb_span = {w: 0.0 for w in smb_windows}
     # Penultimate emitted thickness (coarse). Seeded with the initial H_prev_ so
     # a single-step run degrades to (final - seed)/dt instead of erroring.
     H_penult = H_prev_
@@ -755,6 +784,11 @@ def simulate(
         # `H_prev_` here is the thickness emitted by the previous step (the input
         # to this one); capturing it before the reassignment leaves it holding
         # the second-to-last emitted thickness once the loop ends.
+        for w in smb_windows:
+            if t_prev >= w[0] - 1e-6 and t_next <= w[1] + 1e-6:
+                part = smb_ * dt_step
+                smb_sums[w] = part if smb_sums[w] is None else smb_sums[w] + part
+                smb_span[w] += dt_step
         H_penult = H_prev_
         H_prev_ = H
         t_prev = t_next
@@ -780,10 +814,17 @@ def simulate(
 
     states[state.t] = state  # the final state is always available
 
+    for w in smb_windows:
+        if abs(smb_span[w] - (w[1] - w[0])) > 1e-4:
+            raise ValueError(
+                f"smb window {w}: steps inside it cover {smb_span[w]} yr, not "
+                f"{w[1] - w[0]} - both ends must be recorded times inside the run")
+
     return SimResult(
         states=states,
         final=state,
         volumes=volumes,
         H_prev=H_penult,
         H_boundary=H_boundary,
+        smb_windows={w: smb_sums[w] / (w[1] - w[0]) for w in smb_windows},
     )

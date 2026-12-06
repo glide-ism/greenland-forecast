@@ -33,7 +33,11 @@ from torch.nn.functional import grid_sample
 from ggapp.torch import GGaPPMap, GGaPPWhiten
 
 from .config import LossWeight, MaternNoise, resolve_weight
-from .loss import _huber, marginal_velocity_log_likelihood
+from .loss import (_huber, hypsometric_band_mean, hypsometric_flux,
+                   hypsometric_flux_index, hypsometric_position, marginal_velocity_log_likelihood,
+                   marginal_velocity_two_factor, profiled_velocity_log_likelihood,
+                   surge_alpha, surge_factor_floor, surge_quadrature,
+                   surge_quadrature_two_factor)
 
 
 # --------------------------------------------------------------------------- #
@@ -464,6 +468,16 @@ class Observation:
     def required_times(self) -> tuple:
         return ()
 
+    # (t0, t1) windows over which this term needs the model's mean SMB
+    # (`SimResult.smb_window_mean`); both ends must be required times.
+    smb_windows: tuple = ()
+    # Member observations of a composite term (found by name through
+    # `GlacierProblem.get_observation`); empty for ordinary terms.
+    children: tuple = ()
+    # {part: float} breakdown of the last `loss` value, for the log; None for
+    # terms that are a single number.
+    loss_parts = None
+
     def weight_at(self, iteration: int, level: int, *, schedule: bool) -> float:
         return resolve_weight(self.weight, iteration, level, schedule=schedule)
 
@@ -582,13 +596,45 @@ class VelocityObservation(Observation):
     Either a plain pseudo-Huber on the cell-centered residual, or (when
     `surge_biased` is set) the per-glacier marginal likelihood over a velocity
     scaling eta in (0, 1] (observed = eta * model) with Beta(alpha, 1) priors,
-    `alpha_surge` for RGI surge_type == 3 and `alpha_nonsurge` otherwise. The
+    `alpha_surge` for RGI surge_type == 3 and `alpha_nonsurge` otherwise
+    (None: no eta for that class, fitted at eta = 1; see
+    `loss.surge_quadrature` for why a large glacier needs None, not a large
+    alpha, to keep its speed level constrained). The
     marginal is formed in the likelihood's own units and tempered by the
     weight afterwards, so the weight expresses trust in the product while the
     alphas express how much the mosaic may under-read the model per glacier
     (alpha=2 is very permissive; hold non-surging glaciers near eta=1 with
     alpha ~ 30-50, or make them permissive too if the mosaic is not trusted
     on slow ice).
+
+    `alpha_surge_toe` (None = off, the single-factor model, bit-identical)
+    gives every surge-type glacier a SECOND factor and lets the under-read
+    vary along flow: observed = [eta_toe (1 - zeta) + eta_head zeta] * model,
+    zeta = `flow_coord` (the glacier's hypsometric position, 0 at the toe, 1
+    at the head), eta_head ~ Beta(alpha_surge, 1), eta_toe ~
+    Beta(alpha_surge_toe, 1), independent. One factor per glacier is set by
+    the fast upper glacier and cannot also describe a quiescent, nearly
+    stagnant tongue; the model then has only the bed left to slow the tongue
+    (flux is fixed, speed ~ 1/H — delta 2026-11, Gakona: 1 km of ice). Mind
+    the quadrature floor u_min^(1/alpha) (`loss.surge_quadrature_two_factor`):
+    alpha 10 cannot go below 0.65, so the toe wants alpha ~ 1-2. Non-surge
+    glaciers keep their single factor (`alpha_nonsurge`) or none. The last
+    evaluation's posterior-mean factors are in `surge_factors`
+    ({"labels", "eta_head", "eta_toe"}).
+
+    `surge_profile` (False = the quadrature marginal, bit-identical)
+    OPTIMIZES the factors per glacier instead of integrating over them:
+    loss = min_eta [cost(eta) + sum alpha ln(1/eta)], eta in (0, 1], for the
+    single- and the two-factor model alike
+    (`loss.profiled_velocity_log_likelihood`, which has the measurements).
+    The fixed quadrature nodes are several posterior widths apart on any
+    sizeable glacier, so the marginal acts as a nearest-node search with a
+    floor at 0.013^(1/alpha) and a wrong gradient; the profile has neither
+    and needs no low toe alpha to reach a stagnant tongue. `surge_factors`
+    then holds the fitted optimum: {"labels", "eta"} single-factor,
+    {"labels", "eta_head", "eta_toe"} (+ "labels_single", "eta" for
+    non-surge glaciers with a factor) two-factor; `surge_profile_passes` is
+    the inner solver's pixel-pass count.
 
     `mask_unobserved` decides what a mosaic pixel with `v_mask == 0` (no
     retrieved motion: |v_obs| <= 1 m/yr in make_velocity.py — every off-ice
@@ -611,11 +657,32 @@ class VelocityObservation(Observation):
 
     def __init__(self, *, u_obs, v_obs, v_mask, time: float, sigma: float,
                  nu: float, surge_biased: bool, weight: LossWeight,
-                 outlier_threshold: float, alpha_surge: float = 2.0,
-                 alpha_nonsurge: float = 6.0, mask_unobserved: bool = False,
+                 outlier_threshold: float, alpha_surge: Optional[float] = 2.0,
+                 alpha_nonsurge: Optional[float] = 6.0, mask_unobserved: bool = False,
                  noise: Optional[MaternNoise] = None, noise_model=None,
-                 sigma_pixel=None):
+                 sigma_pixel=None, alpha_surge_toe: Optional[float] = None,
+                 flow_coord=None, surge_profile: bool = False,
+                 eta_floor=None):
         super().__init__(weight=weight)
+        if surge_profile and not surge_biased:
+            raise ValueError("surge_profile needs surge_biased=True")
+        if eta_floor is not None and not surge_profile:
+            raise ValueError("a factor floor (surge_max_excess) needs surge_profile=True "
+                             "(the quadrature has no bound to move)")
+        # (n_glaciers,) lower bound on the under-read factors, or None
+        # (`loss.surge_factor_floor`; set by VelocitySpec.surge_max_excess).
+        self.eta_floor = eta_floor
+        self.surge_profile = surge_profile
+        self.surge_profile_passes = None
+        if alpha_surge_toe is not None:
+            if not surge_biased or alpha_surge is None:
+                raise ValueError("alpha_surge_toe needs surge_biased=True and an alpha_surge "
+                                 "(the head factor's prior)")
+            if flow_coord is None:
+                raise ValueError("alpha_surge_toe needs flow_coord (the along-flow coordinate)")
+        self.alpha_surge_toe = alpha_surge_toe
+        self.flow_coord = flow_coord
+        self.surge_factors = None   # last posterior-mean (eta_head, eta_toe), diagnostic
         # Optional per-pixel error stds (sigma_u, sigma_v), m/yr, from the
         # mosaic's own error rasters (VelocitySpec.per_pixel_error): the
         # residual is normalized by them before whitening (the member then
@@ -689,9 +756,80 @@ class VelocityObservation(Observation):
             out["z_u"], out["z_v"] = out["r_u"], out["r_v"]
         return out
 
-    def _loss_whitened(self, *, sim, config, domain, weight):
-        from numpy.polynomial.legendre import leggauss
+    def _profiled_surge_loss(self, U_obs, U_mod, U_head, sigma, labels, domain,
+                             weight, scale):
+        """`surge_profile`: the under-read factors optimized per glacier
+        (`loss.profiled_velocity_log_likelihood`). U_head = None is the
+        single-factor model; otherwise surge-type glaciers get (head, toe)
+        and every other pixel its single factor / the plain likelihood.
+        Inputs as in `_two_factor_loss`."""
+        G = domain.surge_type.shape[0]
+        if U_head is None:
+            lab, alpha = surge_alpha(domain.surge_type, labels,
+                                     self.alpha_surge, self.alpha_nonsurge)
+            J, post = profiled_velocity_log_likelihood(
+                U_obs, (U_mod,), sigma, lab, alpha.view(1, G), self.nu, weight, scale,
+                eta_min=self.eta_floor)
+            self.surge_factors = {"labels": post["labels"], "eta": post["eta"][0]}
+            if self.eta_floor is not None:
+                self.surge_factors["floor"] = self.eta_floor[post["labels"]]
+            self.surge_profile_passes = post["passes"]
+            self._warn_unconverged(post)
+            return J
+        lab2, _ = surge_alpha(domain.surge_type, labels, self.alpha_surge, None)
+        two = lab2 >= 0
+        rest = ~two
+        lab1, alpha1 = surge_alpha(domain.surge_type, labels, None, self.alpha_nonsurge)
+        J1, post1 = profiled_velocity_log_likelihood(
+            U_obs[rest], (U_mod[rest],), sigma[rest], lab1[rest], alpha1.view(1, G),
+            self.nu, weight, scale, eta_min=self.eta_floor)
+        alpha2 = torch.tensor([[float(self.alpha_surge)], [float(self.alpha_surge_toe)]],
+                              device=U_obs.device, dtype=torch.float32).expand(2, G)
+        J2, post2 = profiled_velocity_log_likelihood(
+            U_obs[two], (U_head[two], (U_mod - U_head)[two]), sigma[two], lab2[two],
+            alpha2, self.nu, weight, scale, eta_min=self.eta_floor)
+        self.surge_factors = {"labels": post2["labels"], "eta_head": post2["eta"][0],
+                              "eta_toe": post2["eta"][1]}
+        if self.eta_floor is not None:
+            self.surge_factors["floor"] = self.eta_floor[post2["labels"]]
+        if post1["labels"].numel():
+            self.surge_factors.update(labels_single=post1["labels"], eta=post1["eta"][0])
+        self.surge_profile_passes = max(post1["passes"], post2["passes"])
+        self._warn_unconverged(post1)
+        self._warn_unconverged(post2)
+        return J1 + J2
 
+    @staticmethod
+    def _warn_unconverged(post):
+        if not post["converged"]:
+            print(f"[vel] WARNING: surge-factor profile not converged after "
+                  f"{post['passes']} passes; the envelope gradient is approximate")
+
+    def _two_factor_loss(self, U_obs, U_mod, U_head, sigma, labels, domain,
+                         weight, scale):
+        """Surge-type glaciers under the two-factor marginal, every other
+        pixel under the single-factor / plain likelihood. Inputs are the
+        flattened (N, 2) stacks (U_head = zeta * U_mod), (N,) sigma and
+        labels, already filtered consistently."""
+        if self.surge_profile:
+            return self._profiled_surge_loss(U_obs, U_mod, U_head, sigma, labels,
+                                             domain, weight, scale)
+        lab2, eta_head, eta_toe, log_w = surge_quadrature_two_factor(
+            domain.surge_type, labels, self.alpha_surge, self.alpha_surge_toe)
+        two = lab2 >= 0
+        rest = ~two
+        lab1, eta_nodes, log_w_eff = surge_quadrature(
+            domain.surge_type, labels, None, self.alpha_nonsurge)
+        J = marginal_velocity_log_likelihood(
+            U_obs[rest], U_mod[rest], sigma[rest], lab1[rest], eta_nodes,
+            log_w_eff, self.nu, weight, scale)
+        J2, self.surge_factors = marginal_velocity_two_factor(
+            U_obs[two], U_head[two], (U_mod - U_head)[two], sigma[two], lab2[two],
+            domain.surge_type.shape[0], eta_head, eta_toe, log_w,
+            self.nu, weight, scale)
+        return J + J2
+
+    def _loss_whitened(self, *, sim, config, domain, weight):
         scale = config.loss_scale
         u_pred, v_pred = self._predicted(sim.at(self.time))
         m = self._valid_mask()
@@ -703,20 +841,23 @@ class VelocityObservation(Observation):
                                  _whiten(W, m * self.v_obs / sv).ravel()), dim=1)
             Z_mod = torch.stack((_whiten(W, m * u_pred / su).ravel(),
                                  _whiten(W, m * v_pred / sv).ravel()), dim=1)
-            labels = domain.rgi_label.ravel()
             sigma = torch.ones(Z_obs.shape[0], device='cuda',
                                dtype=torch.float32)
-            nodes, weights = leggauss(10)
-            eta_nodes = torch.tensor((nodes + 1) / 2, device='cuda',
-                                     dtype=torch.float32)
-            w_gl = torch.tensor(weights / 2, device='cuda', dtype=torch.float32)
-
-            alpha = torch.where(domain.surge_type == 3,
-                                self.alpha_surge, self.alpha_nonsurge).cuda()
-
-            log_w_eff = (torch.log(w_gl)[:, None]
-                         + torch.log(alpha)[None, :]
-                         + (alpha[None, :] - 1) * torch.log(eta_nodes[:, None]))
+            if self.alpha_surge_toe is not None:
+                # W is linear, so the toe stack is Z_mod - Z_head exactly
+                mz = m * self.flow_coord
+                Z_head = torch.stack((_whiten(W, mz * u_pred / su).ravel(),
+                                      _whiten(W, mz * v_pred / sv).ravel()), dim=1)
+                return self._two_factor_loss(
+                    Z_obs, Z_mod, Z_head, sigma, domain.rgi_label.ravel(),
+                    domain, weight, scale)
+            if self.surge_profile:
+                return self._profiled_surge_loss(
+                    Z_obs, Z_mod, None, sigma, domain.rgi_label.ravel(),
+                    domain, weight, scale)
+            labels, eta_nodes, log_w_eff = surge_quadrature(
+                domain.surge_type, domain.rgi_label.ravel(),
+                self.alpha_surge, self.alpha_nonsurge)
 
             return marginal_velocity_log_likelihood(
                 Z_obs, Z_mod, sigma, labels, eta_nodes, log_w_eff,
@@ -734,8 +875,6 @@ class VelocityObservation(Observation):
             return self._loss_whitened(sim=sim, config=config, domain=domain,
                                        weight=weight)
 
-        from numpy.polynomial.legendre import leggauss
-
         scale = config.loss_scale * dx ** 2
         state = sim.at(self.time)
         # Feature-tracked mosaics observe the SURFACE velocity, u + ud/(n+1)
@@ -748,7 +887,9 @@ class VelocityObservation(Observation):
         if self.surge_biased:
             U_obs = torch.stack((self.u_obs.ravel(), self.v_obs.ravel()), dim=1)
             U_mod = torch.stack((u_pred.ravel(), v_pred.ravel()), dim=1)
-            labels = domain.rgi_label.ravel()
+            labels, eta_nodes, log_w_eff = surge_quadrature(
+                domain.surge_type, domain.rgi_label.ravel(),
+                self.alpha_surge, self.alpha_nonsurge)
             if self.mask_unobserved:
                 keep = self.v_mask.ravel() > 0.0
                 U_obs, U_mod, labels = U_obs[keep], U_mod[keep], labels[keep]
@@ -762,17 +903,22 @@ class VelocityObservation(Observation):
             else:
                 sigma = self.sigma * torch.ones(U_obs.shape[0], device='cuda',
                                                 dtype=torch.float32)
-            nodes, weights = leggauss(10)
-            eta_nodes = torch.tensor((nodes + 1) / 2, device='cuda',
-                                     dtype=torch.float32)
-            w_gl = torch.tensor(weights / 2, device='cuda', dtype=torch.float32)
 
-            alpha = torch.where(domain.surge_type == 3,
-                                self.alpha_surge, self.alpha_nonsurge).cuda()
+            if self.alpha_surge_toe is not None:
+                zeta = self.flow_coord.ravel()
+                lab_all = domain.rgi_label.ravel()
+                if self.mask_unobserved:
+                    zeta, lab_all = zeta[keep], lab_all[keep]
+                return self._two_factor_loss(
+                    U_obs, U_mod, zeta.unsqueeze(1) * U_mod, sigma, lab_all,
+                    domain, weight, scale)
 
-            log_w_eff = (torch.log(w_gl)[:, None]
-                         + torch.log(alpha)[None, :]
-                         + (alpha[None, :] - 1) * torch.log(eta_nodes[:, None]))
+            if self.surge_profile:
+                lab_all = domain.rgi_label.ravel()
+                if self.mask_unobserved:
+                    lab_all = lab_all[keep]
+                return self._profiled_surge_loss(
+                    U_obs, U_mod, None, sigma, lab_all, domain, weight, scale)
 
             return marginal_velocity_log_likelihood(
                 U_obs, U_mod, sigma, labels, eta_nodes, log_w_eff,
@@ -809,7 +955,108 @@ class VelocityObservation(Observation):
             alpha_surge=self.alpha_surge, alpha_nonsurge=self.alpha_nonsurge,
             mask_unobserved=self.mask_unobserved,
             noise=self.noise, noise_model=self.noise_model,
-            sigma_pixel=self.sigma_pixel)
+            sigma_pixel=self.sigma_pixel,
+            alpha_surge_toe=self.alpha_surge_toe, flow_coord=self.flow_coord,
+            surge_profile=self.surge_profile, eta_floor=self.eta_floor)
+
+    def factor_floor(self, labels, n_glaciers: int, max_excess: float, quantile: float):
+        """`loss.surge_factor_floor` from this mosaic: (floor, U), each
+        (n_glaciers,), U the per-glacier `quantile` of observed speed over the
+        pixels that enter the misfit. labels: (ny, nx) long."""
+        keep = (self._valid_mask() > 0) & (labels >= 0)
+        speed = torch.sqrt(self.u_obs ** 2 + self.v_obs ** 2)
+        return surge_factor_floor(speed[keep], labels[keep], n_glaciers, max_excess, quantile)
+
+    def diagnostics(self):
+        if self.flow_coord is None:
+            return {}
+        return {"surge_zeta": self.flow_coord}
+
+
+class LogSpeedObservation(Observation):
+    """Log-speed misfit at the mosaic's epoch, a companion to the velocity term.
+
+    r = ln(U_mod / U_obs) with both speeds regularized,
+    U = sqrt(u^2 + v^2 + eps^2), so the misfit is relative above `eps` (m/yr),
+    goes over to an absolute one of scale eps * sigma below it, and stays smooth
+    at u = 0. A relative error weighs a slow cell's misfit like a fast cell's,
+    so next to the linear velocity term (per-pixel std = max(floor,
+    rel * |v|)) this one dominates below the crossover speed floor / sigma and
+    adds little on fast ice, where the linear term's relative part already
+    binds. Its gradient in log beta is O(1) per sigma wherever the ice slides,
+    whatever the speed, while the linear term's scales with the speed itself.
+
+    `sigma` is the log-space std (a relative error: 0.1 = 10 %); with
+    `sigma_pixel` the mosaic's own component errors propagated to log speed,
+    (|vx| err_x, |vy| err_y) / U_obs^2, enter as max(sigma, err_log), and with
+    a `noise` model the normalized residual is whitened by a unit Matérn member
+    whose noise.sigma multiplies the per-pixel std (the DhdtObservation
+    convention). Pixels outside `valid` (v_mask under mask_unobserved) carry
+    no misfit; they are zeroed before whitening.
+    """
+
+    name = "logvel"
+
+    def __init__(self, *, u_obs, v_obs, valid, time: float, sigma: float,
+                 nu: float, eps: float, weight: LossWeight,
+                 noise: Optional[MaternNoise] = None, noise_model=None,
+                 err_log=None):
+        super().__init__(weight=weight)
+        self.u_obs = u_obs
+        self.v_obs = v_obs
+        self.valid = valid
+        self.time = time
+        self.sigma = sigma
+        self.nu = nu
+        self.eps = eps
+        self.noise = noise
+        self.noise_model = noise_model
+        self.err_log = err_log
+        self.log_U_obs = 0.5 * torch.log(u_obs ** 2 + v_obs ** 2 + eps ** 2)
+
+    @property
+    def required_times(self):
+        return (self.time,)
+
+    def _sigma_pixel(self):
+        sigma = self.sigma if self.err_log is None else torch.clamp(self.err_log, min=self.sigma)
+        if self.noise is not None:
+            sigma = sigma * self.noise.sigma
+        return sigma
+
+    def _normalized(self, sim):
+        u_pred, v_pred = VelocityObservation._predicted(sim.at(self.time))
+        log_U = 0.5 * torch.log(u_pred ** 2 + v_pred ** 2 + self.eps ** 2)
+        return (log_U - self.log_U_obs) / self._sigma_pixel() * self.valid
+
+    def residuals(self, *, sim, physical, config, domain, mask, dx):
+        r = self._normalized(sim)
+        z = _whiten(self.noise_model, r) if self.noise is not None else r
+        return {"r": r, "z": z}
+
+    def loss(self, *, sim, physical, config, domain, mask, dx, weight):
+        r = self._normalized(sim)
+        if self.noise is not None:
+            return config.loss_scale * weight * _huber(_whiten(self.noise_model, r), self.nu).sum()
+        return config.loss_scale * dx ** 2 * weight * _huber(r, self.nu).sum()
+
+    def randomized(self, *, eps_logU=None):
+        eps_logU = torch.randn_like(self.u_obs) if eps_logU is None else eps_logU
+        if self.noise is not None:
+            eps_logU = GGaPPMap.apply(self.noise_model, eps_logU.contiguous())
+        # perturb the regularized speed, keep the direction
+        U = torch.exp(self.log_U_obs)
+        U_new = U * torch.exp(eps_logU * self._sigma_pixel() * self.valid)
+        f = torch.sqrt(torch.clamp(U_new ** 2 - self.eps ** 2, min=0.0)) \
+            / torch.sqrt(torch.clamp(U ** 2 - self.eps ** 2, min=1e-12))
+        return LogSpeedObservation(
+            u_obs=self.u_obs * f, v_obs=self.v_obs * f, valid=self.valid,
+            time=self.time, sigma=self.sigma, nu=self.nu, eps=self.eps,
+            weight=self.weight, noise=self.noise, noise_model=self.noise_model,
+            err_log=self.err_log)
+
+    def diagnostics(self):
+        return {"logvel_valid": self.valid}
 
 
 class ExtentObservation(Observation):
@@ -1391,6 +1638,240 @@ class DhdtObservation(Observation):
                 "dhdt_mask": self.dhdt_mask}
 
 
+class SurgeVelocityDhdtObservation(Observation):
+    """Velocity and dh/dt scored jointly under a per-glacier FLUX factor.
+
+    The model cannot surge: its flux is the cycle-mean (balance) flux. On a
+    surge-type glacier (RGI surge_type == 3) the flux during the observation
+    window is taken to be phi(zeta) times the model's,
+
+        phi(zeta) = phi_toe (1 - zeta) + phi_head zeta,    phi in (0, 1]^2,
+
+    zeta = `loss.hypsometric_position` (0 toe, 1 head). The forward model is
+    untouched; phi enters the two observation operators only:
+
+        velocity :  observed = phi(zeta) * model
+        dh/dt    :  observed = SMB - div(phi q)
+                             = rate + (1 - phi(zeta)) d - (phi_head - phi_toe) G
+
+    with `rate` the model's two-snapshot thickness rate, d = SMB - rate its
+    window-mean flux divergence (`SimResult.smb_window_mean`; zero where the
+    model holds no ice at either end of the window, where continuity is not
+    what sets the rate), and G = q . grad(zeta) from `loss.hypsometric_flux`.
+    d is averaged over `n_bands` equal-area zeta bands per glacier
+    (`loss.hypsometric_band_mean`; None keeps it pixelwise): a factor on the
+    along-flow flux says nothing about how the model distributes emergence
+    across a contour. d is never differenced from fluxes — its across-contour
+    structure is the SMB's (within-band sd ~0.5 m/yr on the delta surge
+    glaciers against 0.13-0.24 for the rate): avalanche deposition in the
+    upper half (r = 0.75-0.92), the debris melt multiplier in the lower
+    (r = -0.5 to -0.8), and it is nearly uncorrelated with the observed
+    residual's across-contour part (r = -0.17 to +0.19). d is also zero off
+    the surge-type glaciers: whitening is not local, and a neighbour's d
+    would otherwise be scaled by this glacier's factors.
+    A stagnant tongue (phi_toe -> 0) is thus predicted to thin at its
+    ablation rate, and the ice a rising phi lets in from above but not out
+    below piles up mid-glacier (the G term); total mass change is conserved.
+    Both residuals are linear in (phi_head, phi_toe), so the factors are
+    profiled per glacier over the SUM of the two whitened costs,
+
+        loss = loss_scale * [ c_vel(phi) + c_dhdt(phi)
+                              + alpha_head ln(1/phi_head) + alpha_toe ln(1/phi_toe) ],
+
+    by `loss.profiled_velocity_log_likelihood` (one convex inner solve; phi
+    detached, envelope gradient). Every other glacier, and every unlabelled
+    pixel, gets the plain likelihoods exactly (phi = 1). Both members must
+    carry a MaternNoise model. Motivation and the delta measurements: see
+    CLAUDE.md ("Joint flux factor").
+
+    `vel` / `dhdt` are ordinary observations kept as `children` (found by
+    name through `GlacierProblem.get_observation`); their own surge settings
+    are not used. Diagnostics: `surge_factors` ({"labels", "eta_head",
+    "eta_toe"}), `loss_parts` (velocity / dh/dt / prior shares of the last
+    value) and the `residuals()` fields.
+    """
+
+    name = "surge"
+
+    def __init__(self, *, vel, dhdt, zeta, alpha_head: float, alpha_toe: float,
+                 ice_min: float, weight: LossWeight = 1.0,
+                 n_bands: Optional[int] = 20, eta_floor=None):
+        super().__init__(weight=weight)
+        if vel.noise is None or dhdt.noise is None:
+            raise ValueError("SurgeVelocityDhdtObservation: both the velocity and the "
+                             "dh/dt member need a MaternNoise model (whitened misfits)")
+        if dhdt.legacy_final_step:
+            raise ValueError("SurgeVelocityDhdtObservation: the dh/dt product has no "
+                             "time window (legacy final-step mode)")
+        if alpha_head <= 0 or alpha_toe <= 0:
+            raise ValueError("SurgeVelocityDhdtObservation: alpha_head and alpha_toe must be > 0")
+        self.vel = vel
+        self.dhdt = dhdt
+        self.children = (vel, dhdt)
+        self.zeta = zeta
+        self.alpha_head = float(alpha_head)
+        self.alpha_toe = float(alpha_toe)
+        self.ice_min = float(ice_min)
+        self.n_bands = n_bands
+        # (n_glaciers,) lower bound on both factors, or None
+        # (`loss.surge_factor_floor`; SurgeVelocityDhdtSpec.max_excess).
+        self.eta_floor = eta_floor
+        self.noise = vel.noise          # weight == 1 contract (validate_noise_weights)
+        self.surge_factors = None
+        self.profile_passes = None
+        self._labels = None
+        self._index = None
+
+    @property
+    def required_times(self):
+        return tuple(sorted(set(self.vel.required_times) | set(self.dhdt.required_times)))
+
+    @property
+    def smb_windows(self):
+        return ((self.dhdt.t0, self.dhdt.t1),)
+
+    def _surge_labels(self, domain):
+        """Flattened labels, -1 on every pixel without a factor (static)."""
+        if self._labels is None:
+            lab, _ = surge_alpha(domain.surge_type, domain.rgi_label.ravel(), 1.0, None)
+            self._labels = lab
+            self._index = hypsometric_flux_index(lab, self.zeta.ravel(),
+                                                 n_bands=self.n_bands)
+        return self._labels
+
+    def _stacks(self, sim, domain):
+        """Whitened (N, 2) stacks with residual = o - phi_head B_head - phi_toe B_toe
+        for both members (the dh/dt ones padded with a zero second column)."""
+        lab = self._surge_labels(domain)
+        z = self.zeta
+        v, h = self.vel, self.dhdt
+        u_pred, v_pred = v._predicted(sim.at(v.time))
+        m = v._valid_mask()
+        W = v.noise_model
+        su, sv = v._sigma_uv() if v.sigma_pixel is not None else (1.0, 1.0)
+
+        def pair(a, b):
+            return torch.stack((_whiten(W, a).ravel(), _whiten(W, b).ravel()), dim=1)
+
+        Vo = pair(m * v.u_obs / su, m * v.v_obs / sv)
+        Vm = pair(m * u_pred / su, m * v_pred / sv)
+        Vh = pair(m * z * u_pred / su, m * z * v_pred / sv)
+
+        rate = h.model_rate(sim, "fine")
+        smb = sim.smb_window_mean(h.t0, h.t1, "fine")
+        ice = ((sim.at(h.t0).H_fine > self.ice_min)
+               & (sim.at(h.t1).H_fine > self.ice_min)).to(rate.dtype)
+        d = (smb - rate) * ice
+        if self.n_bands is not None:
+            d = hypsometric_band_mean(d.ravel(), self._index).reshape(d.shape)
+        else:
+            d = d * (lab >= 0).reshape(d.shape).to(d.dtype)
+        G = hypsometric_flux(d.ravel(), self._index).reshape(d.shape)
+        w = h.dhdt_mask / h._sigma_pixel()
+        Wd = h.noise_model
+        Zr = _whiten(Wd, (rate - h.dhdt) * w).ravel()
+        Zd = _whiten(Wd, d * w).ravel()
+        Zh = _whiten(Wd, (z * d + G) * w).ravel()
+        zero = torch.zeros_like(Zr)
+
+        def pad(a):
+            return torch.stack((a, zero), dim=1)
+
+        return {"labels": lab, "Vo": Vo, "Vh": Vh, "Vt": Vm - Vh,
+                "Do": pad(Zr + Zd), "Dh": pad(Zh), "Dt": pad(Zd - Zh),
+                "rate": rate, "d": d, "G": G}
+
+    def _factor_fields(self, lab):
+        """Per-pixel (phi_head, phi_toe) from the last fit, 1 without a factor."""
+        G = int(lab.max()) + 1 if lab.numel() else 0
+        f = self.surge_factors
+        out = []
+        for key in ("eta_head", "eta_toe"):
+            e = torch.ones(max(G, 1), device=lab.device, dtype=torch.float32)
+            if f is not None and f["labels"].numel():
+                e[f["labels"]] = f[key].to(torch.float32)
+            out.append(torch.where(lab >= 0, e[lab.clamp_min(0)], torch.ones_like(e[:1])))
+        return out
+
+    def loss(self, *, sim, physical, config, domain, mask, dx, weight):
+        scale = config.loss_scale
+        st = self._stacks(sim, domain)
+        lab = st["labels"]
+        N = lab.shape[0]
+        G = domain.surge_type.shape[0]
+        dev = lab.device
+        nu = torch.cat((torch.full((N,), float(self.vel.nu), device=dev),
+                        torch.full((N,), float(self.dhdt.nu), device=dev)))
+        alpha = torch.tensor([[self.alpha_head], [self.alpha_toe]],
+                             device=dev, dtype=torch.float32).expand(2, G)
+        J, post = profiled_velocity_log_likelihood(
+            torch.cat((st["Vo"], st["Do"])),
+            (torch.cat((st["Vh"], st["Dh"])), torch.cat((st["Vt"], st["Dt"]))),
+            torch.ones(2 * N, device=dev, dtype=torch.float32),
+            torch.cat((lab, lab)), alpha, nu, weight, scale, eta_min=self.eta_floor)
+        self.surge_factors = {"labels": post["labels"], "eta_head": post["eta"][0],
+                              "eta_toe": post["eta"][1]}
+        if self.eta_floor is not None:
+            self.surge_factors["floor"] = self.eta_floor[post["labels"]]
+        self.profile_passes = post["passes"]
+        if not post["converged"]:
+            print(f"[surge] WARNING: flux-factor profile not converged after "
+                  f"{post['passes']} passes; the envelope gradient is approximate")
+        with torch.no_grad():
+            fh, ft = self._factor_fields(lab)
+            rv = st["Vo"] - fh[:, None] * st["Vh"] - ft[:, None] * st["Vt"]
+            rd = st["Do"] - fh[:, None] * st["Dh"] - ft[:, None] * st["Dt"]
+            prior = -(self.alpha_head * torch.log(post["eta"][0])
+                      + self.alpha_toe * torch.log(post["eta"][1])).sum()
+            k = scale * weight
+            self.loss_parts = {
+                "U": float(k * _huber(torch.sqrt(rv.square().sum(-1)), self.vel.nu).sum()),
+                "dHdt": float(k * _huber(torch.sqrt(rd.square().sum(-1)), self.dhdt.nu).sum()),
+                "prior": float(k * prior)}
+        return J
+
+    def residuals(self, *, sim, physical, config, domain, mask, dx):
+        """The members' plain residuals (`vel_*`, `dhdt_*`) plus the coupled
+        picture at freshly fitted factors: `phi` (the flux factor field),
+        `dhdt_pred` (the dh/dt the product is predicted to see, m/yr),
+        `flux_div` (d) and the whitened coupled residuals `vel_zc_u/v`,
+        `dhdt_zc`."""
+        kw = dict(sim=sim, physical=physical, config=config, domain=domain, mask=mask, dx=dx)
+        out = {f"vel_{k}": x for k, x in self.vel.residuals(**kw).items()}
+        out.update({f"dhdt_{k}": x for k, x in self.dhdt.residuals(**kw).items()})
+        with torch.no_grad():
+            self.loss(weight=1.0, **kw)
+            st = self._stacks(sim, domain)
+            fh, ft = self._factor_fields(st["labels"])
+            shape = self.zeta.shape
+            z = self.zeta.ravel()
+            phi = ft * (1 - z) + fh * z
+            rv = st["Vo"] - fh[:, None] * st["Vh"] - ft[:, None] * st["Vt"]
+            rd = st["Do"] - fh[:, None] * st["Dh"] - ft[:, None] * st["Dt"]
+            out["phi"] = phi.reshape(shape)
+            out["flux_div"] = st["d"]
+            out["dhdt_pred"] = (st["rate"] + (1 - phi.reshape(shape)) * st["d"]
+                                - (fh - ft).reshape(shape) * st["G"])
+            out["vel_zc_u"] = rv[:, 0].reshape(shape)
+            out["vel_zc_v"] = rv[:, 1].reshape(shape)
+            out["dhdt_zc"] = rd[:, 0].reshape(shape)
+        return out
+
+    def randomized(self, *, eps_u=None, eps_v=None, eps_dhdt=None):
+        return SurgeVelocityDhdtObservation(
+            vel=self.vel.randomized(eps_u=eps_u, eps_v=eps_v),
+            dhdt=self.dhdt.randomized(eps_dhdt=eps_dhdt),
+            zeta=self.zeta, alpha_head=self.alpha_head, alpha_toe=self.alpha_toe,
+            ice_min=self.ice_min, weight=self.weight, n_bands=self.n_bands,
+            eta_floor=self.eta_floor)
+
+    def diagnostics(self):
+        out = dict(self.vel.diagnostics())
+        out.update(self.dhdt.diagnostics())
+        out["surge_zeta"] = self.zeta
+        return out
+
+
 def build_divide_mask(rgi_label, domain_mask, u_obs, v_obs, v_mask, *,
                       u_conf: float, buffer_px: int) -> torch.Tensor:
     """0/1 float mask of drainage-divide pixels where cross-basin flux is
@@ -1595,9 +2076,36 @@ class VelocitySpec:
     time: Optional[float] = None
     outlier_threshold: Optional[float] = None
     # Beta(alpha, 1) priors on the per-glacier mosaic under-read factor eta
-    # (surge_biased only); see VelocityObservation.
-    alpha_surge: float = 2.0
-    alpha_nonsurge: float = 6.0
+    # (surge_biased only); see VelocityObservation. None = no eta for that
+    # class (fitted at eta = 1): use alpha_nonsurge=None to correct only the
+    # surge-type glaciers — a finite alpha, however large, leaves a big
+    # glacier's speed level nearly free (loss.surge_quadrature).
+    alpha_surge: Optional[float] = 2.0
+    alpha_nonsurge: Optional[float] = 6.0
+    # Two-factor (along-flow) under-read for the surge-type glaciers
+    # (2026-11-18): None = off (one factor per glacier, bit-identical). A
+    # value gives each surge-type glacier a second factor,
+    #     observed = [eta_toe (1 - zeta) + eta_head zeta] * model,
+    # zeta its hypsometric position (0 toe, 1 head), eta_head ~
+    # Beta(alpha_surge, 1), eta_toe ~ Beta(alpha_surge_toe, 1). The
+    # quadrature cannot go below 0.013^(1/alpha) (0.65 at alpha 10, 0.11 at
+    # 2, 0.013 at 1): a quiescent tongue can be stagnant, so use ~1-2 here.
+    # Needs surge_biased and alpha_surge. See VelocityObservation.
+    alpha_surge_toe: Optional[float] = None
+    # Profile (optimize) the under-read factors per glacier instead of
+    # marginalizing them on the fixed quadrature (2026-11-18; False = the
+    # quadrature, bit-identical): loss = min_eta [cost + alpha ln(1/eta)].
+    # No quadrature floor and no node locking — see
+    # loss.profiled_velocity_log_likelihood. Applies to the single- and the
+    # two-factor model; the alphas keep their meaning (alpha nats per e-fold
+    # of under-read), and with no floor the toe no longer needs alpha ~ 1-2.
+    surge_profile: bool = False
+    # Absolute cap (m/yr) on the speed-up a factor may imply: every factor is
+    # bounded below by U / (U + surge_max_excess), U the glacier's
+    # `surge_excess_quantile` of observed speed (loss.surge_factor_floor).
+    # None = no floor (bit-identical). Needs surge_profile.
+    surge_max_excess: Optional[float] = None
+    surge_excess_quantile: float = 0.99
     # False (historical): v_mask == 0 pixels are observations of ~0 velocity.
     # True: they are undefined and dropped from the misfit.
     mask_unobserved: bool = False
@@ -1652,13 +2160,74 @@ class VelocitySpec:
             .nan_to_num().masked_fill(~domain_mask, 0.0)
         v_mask = torch.tensor(gd.vmask.values, dtype=torch.float32, device="cuda") \
             .nan_to_num().masked_fill(~domain_mask, 0.0)
-        return VelocityObservation(
+        flow_coord = None
+        if self.alpha_surge_toe is not None:
+            flow_coord = hypsometric_position(ctx.domain.rgi_label, ctx.domain.dem)
+        if self.surge_max_excess is not None and not (self.surge_biased and self.surge_profile):
+            raise ValueError("VelocitySpec(surge_max_excess=...) needs surge_biased=True and "
+                             "surge_profile=True")
+        obs = VelocityObservation(
             u_obs=u_obs, v_obs=v_obs, v_mask=v_mask, time=time,
             sigma=sigma, nu=self.nu, surge_biased=self.surge_biased,
             weight=self.weight, outlier_threshold=self.outlier_threshold,
             alpha_surge=self.alpha_surge, alpha_nonsurge=self.alpha_nonsurge,
             mask_unobserved=self.mask_unobserved,
-            noise=self.noise, noise_model=noise_model, sigma_pixel=sigma_pixel)
+            noise=self.noise, noise_model=noise_model, sigma_pixel=sigma_pixel,
+            alpha_surge_toe=self.alpha_surge_toe, flow_coord=flow_coord,
+            surge_profile=self.surge_profile)
+        if self.surge_max_excess is not None:
+            obs.eta_floor, _ = obs.factor_floor(
+                ctx.domain.rgi_label, int(ctx.domain.surge_type.shape[0]),
+                self.surge_max_excess, self.surge_excess_quantile)
+        return obs
+
+
+@dataclass(frozen=True)
+class LogSpeedSpec:
+    """Second velocity likelihood on log speed (see LogSpeedObservation); meant
+    to sit NEXT TO a VelocitySpec, which keeps the direction and the fast ice.
+    Reads the same mosaic (vx, vy, vmask; vx_err / vy_err with
+    per_pixel_error)."""
+    weight: LossWeight = 1.0
+    sigma: float = 0.1              # log-space std (relative error); see noise
+    nu: float = 1.0                 # pseudo-Huber threshold on the (whitened) residual
+    eps: float = 1.0                # m/yr: below it the misfit turns absolute
+    time: Optional[float] = None
+    # True: v_mask == 0 pixels (no retrieved motion) carry no misfit. False:
+    # they are observations of zero speed, i.e. of U_obs = eps.
+    mask_unobserved: bool = True
+    # the mosaic's component errors propagated to log speed, max(sigma, err_log)
+    per_pixel_error: bool = False
+    # Correlated error model: noise.sigma multiplies the per-pixel log std (the
+    # Matérn member has unit sigma); whitened misfit, weight must be 1.
+    noise: Optional[MaternNoise] = None
+
+    def build(self, ctx: ObservationBuildContext) -> LogSpeedObservation:
+        cfg = ctx.config
+        gd = ctx.gridded_data
+        domain_mask = ctx.domain.domain_mask
+        t = lambda da: torch.tensor(da.values, dtype=torch.float32, device="cuda").nan_to_num()
+        u_obs = t(gd.vx).masked_fill(~domain_mask, 0.0)
+        v_obs = t(gd.vy).masked_fill(~domain_mask, 0.0)
+        valid = (t(gd.vmask) if self.mask_unobserved else torch.ones_like(u_obs)) \
+            .masked_fill(~domain_mask, 0.0)
+        err_log = None
+        if self.per_pixel_error:
+            if "vx_err" not in gd or "vy_err" not in gd:
+                raise ValueError("LogSpeedSpec(per_pixel_error=True) needs vx_err / vy_err "
+                                 f"in {cfg.gridded_filename}")
+            err_log = torch.hypot(u_obs * t(gd.vx_err), v_obs * t(gd.vy_err)) \
+                / (u_obs ** 2 + v_obs ** 2 + self.eps ** 2)
+        noise_model = None
+        if self.noise is not None:
+            noise_model = _require_priors(ctx, "LogSpeedSpec").noise_model(
+                "logvel", dataclasses.replace(self.noise, sigma=1.0))
+        time = _resolve_time(self.time, gd.vx, fallback=cfg.t_end,
+                             what="velocity mosaic (vx)")
+        return LogSpeedObservation(
+            u_obs=u_obs, v_obs=v_obs, valid=valid, time=time, sigma=self.sigma,
+            nu=self.nu, eps=self.eps, weight=self.weight, noise=self.noise,
+            noise_model=noise_model, err_log=err_log)
 
 
 @dataclass(frozen=True)
@@ -1939,6 +2508,75 @@ class DhdtSpec:
             noise=self.noise, noise_model=noise_model, name=name,
             sigma_rel=self.sigma_rel,
             sigma_rel_radius=int(round(self.sigma_rel_km * 1e3 / float(ctx.gridded_data.x[1] - ctx.gridded_data.x[0]))) if self.sigma_rel_km else 0)
+
+
+@dataclass(frozen=True)
+class SurgeVelocityDhdtSpec:
+    """Velocity and dh/dt under a shared per-glacier flux factor
+    (`SurgeVelocityDhdtObservation`). Use INSTEAD of separate `VelocitySpec`
+    and `DhdtSpec` entries — it wraps one of each:
+
+        SurgeVelocityDhdtSpec(
+            velocity=VelocitySpec(noise=MaternNoise(...), nu=3, mask_unobserved=True),
+            dhdt=DhdtSpec(noise=MaternNoise(...)),
+            alpha_head=1.0, alpha_toe=1.0)
+
+    Surge-type glaciers (RGI surge_type == 3) get (phi_head, phi_toe) in
+    (0, 1], priors Beta(alpha_head, 1) / Beta(alpha_toe, 1) profiled in
+    ln phi (alpha nats per e-fold); every other glacier the plain
+    likelihoods. The wrapped specs supply the data, masks and error models;
+    their own surge settings (`surge_biased`, `alpha_surge*`,
+    `surge_profile`) are not used, and an `alpha_nonsurge` under
+    `surge_biased` is refused rather than silently dropped. `ice_min` (m;
+    None = 2 * thklim) is the thickness below which a cell's dh/dt is not
+    treated as flux-controlled. `n_bands`: equal-area along-flow bands the
+    model's flux divergence is averaged over per glacier (None = pixelwise).
+    `max_excess` (m/yr; None = off): absolute cap on the speed-up a factor
+    may imply — both factors are bounded below by U / (U + max_excess), U
+    the glacier's `excess_quantile` of observed speed
+    (`loss.surge_factor_floor`), so a glacier already observed at km/yr
+    keeps its velocity constraint while a slow one is unaffected. Without a dh/dt product the term degrades
+    to the wrapped velocity observation alone (with a warning). The loss
+    term, residual fields and log line are keyed "surge"; "vel" and "dhdt"
+    stay reachable through `GlacierProblem.get_observation`.
+    """
+    velocity: VelocitySpec
+    dhdt: DhdtSpec
+    alpha_head: float = 1.0
+    alpha_toe: float = 1.0
+    ice_min: Optional[float] = None
+    n_bands: Optional[int] = 20
+    max_excess: Optional[float] = None
+    excess_quantile: float = 0.99
+    weight: LossWeight = 1.0
+
+    def build(self, ctx: ObservationBuildContext):
+        if self.velocity.noise is None or self.dhdt.noise is None:
+            raise ValueError("SurgeVelocityDhdtSpec: velocity and dhdt both need noise=MaternNoise(...)")
+        if self.velocity.surge_biased and self.velocity.alpha_nonsurge is not None:
+            raise ValueError("SurgeVelocityDhdtSpec: velocity.alpha_nonsurge is not supported "
+                             "(non-surge glaciers get the plain likelihood); set it to None")
+        if (self.dhdt.name or "dhdt") != "dhdt":
+            raise ValueError("SurgeVelocityDhdtSpec wraps the primary dh/dt product (name 'dhdt')")
+        vel = self.velocity.build(ctx)
+        dh = self.dhdt.build(ctx)
+        if dh is None:
+            warnings.warn("SurgeVelocityDhdtSpec: no dh/dt product in this domain; "
+                          "falling back to the wrapped velocity observation alone")
+            return vel
+        validate_noise_weights([vel, dh])
+        ice_min = 2.0 * float(ctx.config.thklim) if self.ice_min is None else float(self.ice_min)
+        eta_floor = None
+        if self.max_excess is not None:
+            eta_floor, _ = vel.factor_floor(
+                ctx.domain.rgi_label, int(ctx.domain.surge_type.shape[0]),
+                self.max_excess, self.excess_quantile)
+        return SurgeVelocityDhdtObservation(
+            vel=vel, dhdt=dh,
+            zeta=hypsometric_position(ctx.domain.rgi_label, ctx.domain.dem),
+            alpha_head=self.alpha_head, alpha_toe=self.alpha_toe,
+            ice_min=ice_min, weight=self.weight, n_bands=self.n_bands,
+            eta_floor=eta_floor)
 
 
 @dataclass(frozen=True)

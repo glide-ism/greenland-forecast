@@ -1121,6 +1121,42 @@ near the margins at coarse levels is the blunter alternative.
    diagonals is real and diagnosed; `cold_start_dt` (1.0) + backtracking is
    what handles it. A correct fix must be tested on warm-started solves and
    through inverse.py, not only cold first steps.
+   **Cold-start NaN, the mechanism measured (2026-11-01, level 2 of
+   `inverse_v1.1_fw50`, `dump/solve_65321.npz`, ~iteration 145 of 200, config
+   `cold_start_dt=None`).** First solve of a forward (u = 0, dt 25): the FINE
+   pre-smoother's first sweep sends one patch (537,226; x 194, y -2720 km,
+   ordinary land ice, H 468, beta 8.9, bed within 40 m of BedMachine) to
+   |vd| 6e7, H 1.6e6, NaN by sweep 5. Backtracking cannot help: every scale
+   repeats that same pre-smoothing. Patch Newton: the shear-row correction
+   grows like vd^2 against eta frozen at u = 0, so the vd diagonal crosses
+   zero on the way to any solution above |vd| ~1.2, here at iteration 8 with
+   smin(J) 2e-8 and a step of 1.5e7 m/yr that nothing limits. The crossing
+   itself is routine: ~6400 patches (5 % of the ice) flip sign on EVERY cold
+   sweep, and the largest Newton step has a 1/x tail, patches per sweep > 10
+   / 100 / 1e3 / 1e4 / 1e5 m/yr: 1130 / 90 / 6 / 0.5 / 0.1, with the SAME tail
+   at dt 25, 5 and 1. What varies is how close a Newton iterate lands to the
+   zero: only this exact float32 beta goes NaN (one ulp away: finite, 10
+   cycles; two ulps: normal; beta x 0.999 or 1.001: 1 V-cycle), so resuming
+   unchanged should repeat it. Not caused by f (land patch, xi identical;
+   f = 0 replay also NaN). So `cold_start_dt` draws another ticket in the same
+   lottery rather than removing the crossing, and the 'thickness row is weak
+   at dt 25' reading above is incomplete; no fatal hit was reached at dt 1
+   (largest forced step 2e4), so its immunity is untested, not shown. Six
+   cold dumps replayed with their saved settings, none / patch-step cap 1e5 /
+   `cold_start_dt=1`: 65321 NaN / 1 cycle / 2; 41762 NaN / 1 / 2; 40908 NaN / 4 /
+   4; v14 NaN / 5 / 6; 2928 unconverged / 5 / 6; dumps_post50 (saved before
+   backtracking) NaN / diverged / NaN. The cap (scale the patch's delta_x
+   when its largest velocity step exceeds the cap; scratch only, NOT in
+   glide) is bit-identical to uncapped over 8 dt-25 steps at 1e5, under 6 mm
+   of H at 1e4 / 1e3, and BREAKS the solution at 300 (212 m); the capped dump
+   matches beta x 1.0001 uncapped to median 1 mm. Not run through inverse.py.
+   LESSONS: a blow-up after a singular step depends on rounding, an
+   instrumented kernel did NOT reproduce the NaN from the identical 1.5e7
+   step, so test a fix in a build that reproduces the failure uninstrumented;
+   and dump `xi` is stale (snapshot before the first compute_residual), compare
+   recomputed fields. Also in that iterate, unrelated to the NaN and untraced:
+   a 21-cell cluster at x -214, y -2512 km with beta down to 6e-8 on grounded
+   ice, one cell of it with the bed 3002 m below BedMachine (H 3224 vs 222).
 
 19. `config.sliding_u0`, `sliding_N_scale_H`, `sliding_N_floor_H` (2026-09-28;
    0 / None = the Alaska behaviour): REGULARIZED COULOMB drag with a
@@ -1172,6 +1208,79 @@ near the margins at coarse levels is the blunter alternative.
    (the plastic bed caps many 25-yr spin-up solves at |r_H| < 150; the
    observation period converges). Not yet inverted: fast-ice beta rises by
    ((|u| + u0) / u0)^m, so `beta_max` may bind at outlets.
+
+   **`config.sliding_b` (2026-10-30, glide `sliding.b`):** the speed factor
+   is now tau_b = beta X^p |u|^m (1 + |u| / u0)^(-b), scaling as |u|^(m - b)
+   beyond u0. b = m is the law above BIT FOR BIT, (1 + |u| / u0)^(-m) =
+   (u0 / (|u| + u0))^m, so every run to date is b = m. `sliding_b = None`
+   (default) means b = m (`config.sliding_exponent_b`), because glide's own
+   default b = 0 is Weertman whatever u0 says and a driver that does not set
+   it silently loses the Coulomb cap. b < m keeps a Weertman tail, b > m is
+   rate-weakening above |u| = m u0 / (b - m). Set in `problem.py` and
+   `forward_standalone.setup` (recorded as forward_soln.nc `sliding_b`), and
+   read by `ismip_exporter.py`, `tools/beta_force_balance.py` and
+   `tools/convert_beta_warmstart.py --b`. Thinning sensitivity at fixed
+   driving stress is dln|u| / dlnN = 1 / q with q = dln tau / dln|u| =
+   m - b |u| / (|u| + u0): 1 / q is unbounded at b = m, bounded by 1 / (m - b)
+   for b < m. On land that N response does not exist with the pure flotation
+   fraction, xi = 1 whatever H; there 1 / q acts only on the driving stress.
+   The Greenland config's law under test (`inverse_v1.1_newslidinglaw`) is
+   this speed factor on the PURE flotation fraction (`sliding_N_scale_H=None`),
+   so it differs from v1.1 in xi even at b = m, and beta's scale changes:
+   plug-flow force balance on the observed geometry gives a median beta of
+   3.2 on pure xi, flat in speed (3.3 / 2.9 / 2.9 / 3.3 / 5.2 at < 30 / 30-100
+   / 100-300 / 300-1000 / > 1000 m/yr), against 1.7 on the dimensional N (1.5
+   ... 7.2). `beta_init_force_balance.p` (2026-09-29) was built for the
+   dimensional law.
+
+   **Budd-Coulomb, tried and REMOVED (2026-10-31 / 11-01; `sliding.C`,
+   `inverse_v1.1_buddcoulomb`).** u0 = (C N_star / beta)^(1 / b) per cell, the
+   generalized harmonic mean of beta (N / N_star) |u|^m and C N, tail C N
+   whatever beta. Plasticity is then set by mu / C, not by speed, and on land mu
+   is the local slope. User, after inversions at several C: small geometric
+   changes put large regions on the Coulomb branch, with bad optimization
+   behaviour at every C tried, and where the optimization behaved the result
+   was close to v1.1. Rolled back; `sliding.b` stays. OPEN, for the fixed-u0 law too: at level 3
+   the full-run adjoint does not match FD along the gradient (ratio ~3) or along
+   smooth log-beta modes (800 km 5.8 vs -118, 300 km 0.15 vs 0.06, 100 km 1.6 vs
+   1.2 under Budd-Coulomb), and FD at steps 0.04 vs 0.01 disagrees with itself,
+   so J is rough at that scale; the frozen-state `compute_gradient_beta` check
+   is 0.9974-0.9985 and glide's `grad_test` floors on solver noise at m = 1/3.
+
+   **`config.sliding_water_fraction` (2026-11-01, glide
+   `sliding.water_fraction`; 0 = the ocean is the only source of water
+   pressure, the Alaska behaviour):** p_w = max(p_ocean, f p_i), so N / p_i =
+   min(xi_f, 1 - f), one clamp in `compute_flotation_fraction` (viscosity.cu)
+   with dxi_dH 0 in the clamped band; every drag evaluation reads xi, so nothing
+   else changes. f = 0 cannot clamp. WHAT f CAN AND CANNOT DO: on land N =
+   (1 - f) rho_i g H is an exact rescale of beta, for ANY static f(x), so land
+   ice has no new response at all; N_scale_H = (1 - f) x its f = 0 value makes
+   the land law bit-identical to v1.1 (the Greenland config does this, so beta's
+   prior and beta_max keep their meaning). Likewise the linear blend p_w =
+   p_ocean + f (p_i - p_ocean) is a pure rescale everywhere: only a NONLINEAR
+   combination is a new model, and any land effect needs a water pressure that
+   is not a fixed multiple of the local overburden (cf. the fixed heads and
+   smoothed overburden of 2026-09-28). f only acts on marine ice, where it
+   replaces nu = dlnN/dlnH = 1 / xi_f by 1 wherever xi_f > 1 - f: it turns the
+   ocean's amplification OFF over the marine trunk and confines it to a band
+   near flotation, so it interpolates from v1.1 (f = 0) to an ocean-blind Budd
+   law (f -> 1) and can only LOWER the thinning response (the additive
+   p_w = p_ocean + f p_i, xi = max(xi_f - f, 0), is the form that raises it).
+   Offline on the observed geometry: grounded ice is 23 % marine (66 % at
+   > 1000 m/yr, 40 % at 300-1000, median xi_f 0.46 / 0.75). The ocean still sets
+   N on, at f 0.5 / 0.8 / 0.95, 54 / 20 / 3 % of marine cells > 1000 m/yr and
+   18 / 4 / 1 % at 300-1000; mean nu on marine ice > 100 m/yr 1.79 at f = 0,
+   1.59 / 1.42 / 1.19 (median 1.20 -> 1.00 at every f >= 0.3). The present drag is
+   held by beta_new / beta_old = max(xi_f, 1 - f), median 0.84 on those cells,
+   so beta falls and `beta_max` binds less. Checked: nvcc builds the full module
+   in both stress schemes; the real kernel on the CPU matches the formula and
+   dxi_dH, and the land rescale holds on every land test cell. GPU: f = 0
+   reproduces jvp 0.3 %, adjoint 4e-7, grad 0.85 % and Greenland level 3 J 3828.81
+   exactly; f = 0.8 jvp 0.3 %, adjoint 7e-8, grad 0.51 %, level 3 from the prior
+   start J 3787, same cost, every gradient finite, f on all six levels. NOT run:
+   the inversion, so the predicted response above is algebra, not a result.
+   `tools/beta_force_balance.py` follows the config; `convert_beta_warmstart.py`
+   has no f option. forward_soln.nc records `sliding_water_fraction`.
 
 20. `config.*_prior` may be a `SpectralPriorHyperparams` (2026-09-29; a
    `PriorHyperparams` = the Alaska behaviour, ggapp's multigrid MaternPrior):
@@ -1509,6 +1618,95 @@ near the margins at coarse levels is the blunter alternative.
    ThermalConfig(nz=9, Q_geo=0.042, weighting="mean", thin_ice_isothermal=True,
    couple_rheology=False, surface_T="forcing")` on the isothermal v1.1
    calibration.
+
+25. `observations.LogSpeedSpec` / `LogSpeedObservation` (2026-11-02; a new
+   term, absent = the Alaska behaviour): a SECOND velocity likelihood on log
+   speed, next to the VelocitySpec (which keeps direction and fast ice).
+   r = ln(U_mod / U_obs), U = sqrt(u^2 + v^2 + eps^2) (`eps` m/yr: relative
+   above it, absolute with scale eps sigma below, smooth at u = 0), same
+   surface velocity and fine-grid comparison as `vel`, pseudo-Huber `nu`;
+   per-pixel std max(`sigma`, err_log) with err_log = |(vx err_x, vy err_y)| /
+   U_obs^2 under `per_pixel_error`, times noise.sigma with a unit Matérn
+   member (`noise_logvel`, the DhdtSpec convention); `mask_unobserved` (default
+   True) drops vmask == 0 pixels. Key `logvel`, banner label `logU`. WHY (user):
+   the linear term's 5 m/yr floor cannot see slow ice, and the force-balance
+   beta start (library change 21) that worked around that carries
+   high-frequency structure the prior never diffuses; the log term binds
+   below the crossover floor / sigma. Greenland: sigma 0.1, eps 2, per-pixel
+   error, MaternNoise(1, 10 km, nugget 1), nu 3, i.e. crossover 50 m/yr.
+   Offline on the mosaic (synthetic +20 % speed error per class, change in
+   J_logvel / J_vel): < 10 m/yr 34 / 0.9, 10-30 34 / 6.5, 30-100 28 / 27,
+   100-300 12 / 26, > 300 0.3 / 8. The mosaic's own error exceeds 10 % in
+   log speed on 355 k of 1.74 M valid cells (slow ice, err ~1.4 m/yr), so
+   per_pixel_error softens the term exactly where it is meant to bind --
+   switch it off to trust the slow speeds to sigma. CPU gradcheck passes,
+   gradients finite at u = 0 (and zero there: the term cannot pull ice-free
+   cells into motion). LEVEL-3 TEST (2026-11-02, `inverse_v1.1_fw50_logspeed`
+   level 3 after 200 iterations from the prior, beta_init 3; scratch
+   `logvel/probe_l3.py`, `trade.py`, `rate.py`): J finite (logvel 4292, vel
+   986), every gradient finite, 13 s per forward + backward. The user saw no
+   interior response; it is NOT a no-slip plateau: interior u_b / u_s 0.15
+   (< 15 m/yr) to 0.23 (15-30), FD d ln u_s / d ln beta -0.08..-0.18 over a
+   coherent +0.2 shift, gradient signs right per class. Beta did not move
+   ANYWHERE (median 2.87-3.01 in every class, outlets included) because under
+   `log_beta_mean_mode="centered"` the data reach only z_log_beta (2 km prior),
+   where a smooth regional shift v has |W v|^2 ~1e5: SGD moves it
+   2 lr S / |W v|^2 ~ 4e-4 per iteration (S ~ -100..-200), ~0.08 in 200
+   iterations, and the 50 km mean field only follows the smooth part the short
+   field has already built. The same direction through the mean field has
+   |W v|^2 ~ 120-310, ~0.1-0.17 per iteration at lr 0.1 (additive mode, which
+   would need a lower lr_z_log_beta_mean: the outlet gradients dominate it).
+   Also: the slowest class (< 5 m/yr) runs 1.44x observed with deformation alone
+   ~1.2x (rheology / geometry, not beta); 74 % of J_logvel sits in edge and thin
+   margin cells rather than the interior classes, where the residual is scatter
+   (rms 0.47 in log, mean near 0 at 5-15 m/yr) more than bias at 8 km.
+   **FULL RUN vs v1.1 (user's `inverse_v1.1_fw50_logspeed`: f 0.5, log-speed
+   term, uniform beta 3 start, additive mean mode; compared 2026-11-03 on the
+   two pinned `stage1_reference` replays, `analysis/output/
+   basin_mb_fw50_logspeed/`, scratch `fw50cmp/compare.py`).** Three things
+   changed at once (law, objective, start); the law acts on marine ice only (land
+   is bit-identical by the N_scale_H choice). 1986-2020 v1.1 -> fw50: MB -154 ->
+   -164 (Mankoff -148), SMB 294 -> 255 (337), residual D 448 -> 419 (D + BMB
+   485), gate D 330 -> 316 (1 km reference 359). Attribution: (1) fast marine
+   ice holds the SAME present drag (beta fell by max(xi_f, 0.5); drag-equivalent
+   difference -0.06..+0.04 above 100 m/yr), so the law shows only in the time
+   response: speed-up 1993-2018 on marine ice > 1000 m/yr x1.09 vs x1.12 (300-1000:
+   1.115 vs 1.139; land 1.02-1.03 both), gate D +36.5 vs +39.4 Gt/yr over that
+   span, NW +2.7 vs +6.9. (2) The rest is calibration: the slow interior now
+   matches (model / obs < 10 m/yr 1.47 -> 1.07, 10-30 1.13 -> 0.93) with beta
+   +0.58 (land < 10 m/yr) and far smoother (std of ln beta 0.72 -> 0.52, Laplacian
+   rms 0.20 -> 0.08: v1.1's plug-flow pattern is gone); slower interior = less
+   flux, and the interior dh/dt is fitted equally by both (above 2000 m rms 0.087
+   / 0.085), so accumulation followed: log pbias -0.20 above 2600 m (precip
+   x0.82), -27 Gt/yr of the -38 SMB change there, tbias +0.14..+0.16 K at
+   800-2000 m (-12). The SMB-flux degeneracy of v5 again: D dropped with SMB. The
+   off-track bed is 37 m deeper above 2000 m (radar cells unchanged), +35.6 kGt of
+   initial ice. 73 % of the summed |change| in 1993-2019 dH/dt is on land ice
+   (CE / SE / SW 87-93 %), i.e. NOT the law.
+   **CONTROLLED FORWARD (2026-11-03): v1.1's calibration under the f 0.5 law**,
+   pinned exactly like `--stage1`, scratch `fw50cmp/lawtest.py` (convert / run;
+   `inverse_v1.1/stage1_lawtest_{f0,fw50,fw50lia}[_diag]`, converted fields
+   `inverse_v1.1/physical_fields_fw50law[_lia].nc`, `analysis/output/
+   basin_mb_fw50_lawtest/`; 1.5 min per 1 km run). Control f0 (current code and
+   config, v1.1 beta) reproduces the Sep-29 v1.1 replay to 0.1 Gt/yr (dH/dt rms
+   6e-4 m/yr). (a) beta x max(xi_f, 0.5) on cells grounded-marine in v1.1's 2018
+   replay: MB 1986-2020 -154 -> -168, the OPPOSITE of the algebra -- the converted
+   cells hold v1.1's drag to 0.5 % at every saved state (200 ... 2018), but
+   5-7 k cells grounded-marine only during the pinned LIA spin-up (ice-free in
+   2018) were left at v1.1's beta and so carry 2x its drag (xi_f ~0.24 < 1 - f);
+   that buttressing builds +8.3 kGt by 1900 (NW 2.7, NE 1.6, CW 1.5), which
+   relaxes at ~12 Gt/yr through the record = the extra loss, and the inflated
+   thickness gives the larger speed-up (x1.14 vs 1.12). (b) Those cells converted
+   too (xi_f from the control's 1850 state): MB -149 (+5), 2006-19 +7, gate D rise
+   1993-2018 +35.3 vs +39.4, speed-up marine > 1000 m/yr x1.11 vs 1.12, 300-1000
+   1.12 vs 1.14, land identical, SMB identical, mass -3.4 kGt: the predicted damped
+   response, and small. The real fw50 inversion is case (a) in those cells:
+   no velocity data there, its beta stayed at the prior (3.9 vs v1.1's 4.0), i.e.
+   1.9x v1.1's drag, and its spin-up gained 6.0 kGt vs 2.9. So the law is worth
+   +5 Gt/yr (trunk response) and -14 (LIA-extent drag), net ~-10 of MB, ~0 of SMB;
+   the -38 SMB / -29 D difference between the inversions is calibration. Under
+   this law a prior-held beta in data-free marine cells means up to 2x v1.1's drag
+   wherever the spin-up grounds ice that the observations never see.
 
 Adjoint coverage (reviewed 2026-09-13): the flotation fields phi / xi / psi
 are frozen inputs to every glide stencil. The effective-pressure pathway is

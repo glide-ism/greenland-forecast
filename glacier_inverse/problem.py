@@ -333,6 +333,16 @@ class GlacierProblem:
                              if (obs := spec.build(build_ctx)) is not None]
         # Whitened (MaternNoise) terms carry weight == 1 by contract.
         validate_noise_weights(self.observations)
+        # A product scored twice (e.g. a VelocitySpec next to a composite that
+        # already wraps the velocity) is a configuration error.
+        names = [o.name for o in self.observations] \
+            + [c.name for o in self.observations for c in o.children]
+        dup = sorted({n for n in names if names.count(n) > 1})
+        if dup:
+            raise ValueError(
+                f"observation(s) {dup} appear more than once in the config "
+                f"(a composite spec such as SurgeVelocityDhdtSpec replaces the "
+                f"specs it wraps)")
 
         # RTO hook: per-sample perturbed conditioning data (Matheron's rule)
         # consumed by physical_from until reset. Stale PCG warm-start caches
@@ -380,9 +390,14 @@ class GlacierProblem:
         if cfg.smb_model == "enthalpy":
             self.debris = torch.tensor(
                 self.smb_model.grid.geometry.debris.data, device="cuda")
-            self.insol_mean = torch.tensor(
+            # Zero-copy VIEWS of glare's own buffers, not second copies
+            # (0.6 GB each at St. Elias): static geometry that nothing
+            # modifies — EnthalpyStep only ever writes these values back
+            # into the same buffers. Do not do this for t2m/precip, whose
+            # glare buffers are overwritten with the biased per-step cubes.
+            self.insol_mean = torch.as_tensor(
                 self.smb_model.grid.radiation.insol_mean.data, device="cuda")
-            self.insol_dif = torch.tensor(
+            self.insol_dif = torch.as_tensor(
                 self.smb_model.grid.radiation.insol_dif.data, device="cuda")
             self.t_base = torch.tensor(
                 self.smb_model.grid.geometry.t_base.data, device="cuda")
@@ -448,6 +463,8 @@ class GlacierProblem:
         mg.sliding.u_reg.set(cfg.u_reg)
         mg.sliding.water_drag.set(cfg.water_drag)
         mg.sliding.u0.set(float(cfg.sliding_u0))
+        mg.sliding.b.set(float(cfg.sliding_exponent_b))
+        mg.sliding.water_fraction.set(float(cfg.sliding_water_fraction))
         if cfg.sliding_N_scale_H:
             mg.sliding.N_scale_H.set(float(cfg.sliding_N_scale_H))
             mg.sliding.N_floor_H.set(float(cfg.sliding_N_floor_H))
@@ -655,12 +672,29 @@ class GlacierProblem:
         """Union of every observation's required emission times."""
         return merge_times(*[obs.required_times for obs in self.observations])
 
+    @property
+    def smb_windows(self) -> tuple:
+        """Every (t0, t1) window an observation needs the model's mean SMB
+        over (`Observation.smb_windows`; recorded by `simulate`)."""
+        out = []
+        for obs in self.observations:
+            for w in obs.smb_windows:
+                if w not in out:
+                    out.append(w)
+        return tuple(out)
+
     def get_observation(self, name: str) -> Optional[Observation]:
         """The observation with `Observation.name == name`, or None if the
-        domain lacks that product."""
+        domain lacks that product. A composite term's members
+        (`Observation.children`, e.g. the "vel" and "dhdt" inside "surge") are
+        found by their own names."""
         for obs in self.observations:
             if obs.name == name:
                 return obs
+        for obs in self.observations:
+            for child in obs.children:
+                if child.name == name:
+                    return child
         return None
 
     def write_observations(self, output_dir: str,
@@ -1137,6 +1171,7 @@ class GlacierProblem:
             time_writer=time_writer,
             ocean_forcing=self.ocean_forcing,
             dt_schedule=cfg.dt_schedule,
+            smb_windows=self.smb_windows,
             yearly_climate=None if cfg.climatology_only else self.yearly_climate,
             # NOT gated on climatology_only: the missing variance is a property
             # of the climate, not of the anomaly. A drift diagnostic run
@@ -1227,12 +1262,15 @@ class GlacierProblem:
 
         config = self.config.at_iteration(iteration, level, schedule=schedule)
         data_terms = {}
+        data_parts = {}
         for obs in observations:
             weight = obs.weight_at(iteration, level, schedule=schedule)
             data_terms[obs.name] = obs.loss(
                 sim=sim, physical=physical, config=config,
                 domain=self.domain, mask=mask, dx=self.dx, weight=weight,
             )
+            if obs.loss_parts:
+                data_parts[obs.name] = dict(obs.loss_parts)
         J_prior_terms = compute_prior(
             config=config,
             priors=self.priors,
@@ -1247,6 +1285,7 @@ class GlacierProblem:
         )
         return LossTerms(
             data_terms=data_terms,
+            data_parts=data_parts,
             J_prior_bed=J_prior_terms[0],
             J_prior_bed_mean=J_prior_terms[1],
             J_prior_beta=J_prior_terms[2],

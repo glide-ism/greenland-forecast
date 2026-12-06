@@ -23,10 +23,10 @@ speed is sliding; deformation is left to the inversion):
   tau_d / (rho_i g) = H |grad S|                     (head units, S smoothed over --smooth-km)
   u_b   = max(u_obs, --min-ub)
   beta0 = tau_d / (X^p K(u_b) u_b)                    glide's drag at that sliding speed:
-          K = (u_b^2 + u_reg)^((m-1)/2) (u0 / (sqrt(u_b^2 + u_reg) + u0))^m   (Coulomb when u0 > 0)
-          X = xi_f (H + N_floor_H) / N_scale_H or xi_f (normalized), xi_f = clip(1 - d/(r H), 0, 1)
+          K = (u_b^2 + u_reg)^((m-1)/2) (u0 / (sqrt(u_b^2 + u_reg) + u0))^b   (Coulomb when u0 > 0)
+          X = xi_f (H + N_floor_H) / N_scale_H or xi_f (normalized), xi_f = min(clip(1 - d/(r H), 0, 1), 1 - f)
 with H = thickness_obs, S = elevation, d = -bed (bed_obs where finite), r = 0.917 (glide's
-kernel constant), p = 1. Cells that
+kernel constant), f = sliding_water_fraction, p = 1. Cells that
 are floating, ice-free, unobserved or thinner than --min-H take the prior mean; log beta0
 is smoothed over --smooth-log-km (normalized convolution on the valid cells) and clipped
 to [--beta-min, config.beta_max].
@@ -97,7 +97,8 @@ def main():
     m, p = float(cfg.sliding_m), 1.0
 
     Hf = np.maximum(H, 1.0)
-    xi_f = np.clip(1.0 - (-bed) / (R_KERNEL * Hf), 0.0, 1.0)
+    f = float(cfg.sliding_water_fraction)
+    xi_f = np.minimum(np.clip(1.0 - (-bed) / (R_KERNEL * Hf), 0.0, 1.0), 1.0 - f)
     Hs = getattr(cfg, 'sliding_N_scale_H', None)
     X = xi_f * (H + cfg.sliding_N_floor_H) / Hs if Hs else xi_f
     valid = ice & (xi_f > 0) & np.isfinite(uobs) & (uobs > 0) & (tau_head > 0)
@@ -105,7 +106,8 @@ def main():
     ub = np.maximum(np.nan_to_num(uobs), a.min_ub)                   # plug flow
     Sreg = ub ** 2 + float(cfg.u_reg)
     u0 = float(getattr(cfg, 'sliding_u0', 0.0) or 0.0)
-    R = (u0 / (np.sqrt(Sreg) + u0)) ** m if u0 > 0 else 1.0
+    b = float(cfg.sliding_exponent_b)
+    R = (u0 / (np.sqrt(Sreg) + u0)) ** b if u0 > 0 else 1.0
     K = Sreg ** ((m - 1) / 2) * R
     with np.errstate(divide='ignore', invalid='ignore'):
         beta0 = tau_head / (np.maximum(X, 1e-6) ** p * K * ub)
@@ -149,7 +151,7 @@ def main():
           f'0.5|z_log_beta|^2 = {prior_cost:.3g}'
           + (f', 0.5|z_log_beta_mean|^2 = {0.5 * float((d["log_beta_mean"] ** 2).sum()):.3g}' if 'log_beta_mean' in d else ''))
     d['beta_init_source'] = dict(tool='beta_force_balance.py (plug flow)', smooth_km=a.smooth_km,
-                                 smooth_log_km=a.smooth_log_km, min_ub=a.min_ub, u0=u0,
+                                 smooth_log_km=a.smooth_log_km, min_ub=a.min_ub, u0=u0, water_fraction=f,
                                  N_scale_H=Hs, N_floor_H=cfg.sliding_N_floor_H, m=m,
                                  log_beta_prior=repr(cfg.log_beta_prior),
                                  log_beta_mean_prior=repr(getattr(cfg, 'log_beta_mean_prior', None)),

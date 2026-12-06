@@ -855,6 +855,12 @@ class GlacierConfig:
     # See CLAUDE.md and loss.apply_influence_control.
     influence_cap: Optional[dict] = None
     influence_transfer: str = "log"
+    # Exponential moving average of the cap's multiplier psi(x)/x over
+    # iterations: a float for every capped parameter or {z_attr_name: beta},
+    # beta in [0, 1) (0.9 = a ten-iteration memory; 0 = off, bit-identical).
+    # A solve-time device like the learning rates: the fixed points do not
+    # depend on it. The driver keeps the state and restarts it per level.
+    influence_ema: Union[float, dict] = 0.0
 
     # Scalar prior mean of the log_beta field: the Matern prior (and its
     # whitened representation) applies to log_beta - mu_log_beta, so the
@@ -1038,11 +1044,14 @@ class GlacierConfig:
     sliding_m:   float = 1.0 / 3.0
     u_reg:       float = 1.0
     water_drag:  float = 0.01
-    # Regularized Coulomb (2026-09-28, glide `sliding.u0`): the drag is
-    # beta xi^p |u|^m (u0 / (|u| + u0))^m, i.e. Weertman well below u0 (m/yr)
-    # and capped at beta xi^p u0^m above it. 0 = Weertman (the Alaska
-    # behaviour).
+    # Regularized Coulomb (2026-09-28, glide `sliding.u0`, `sliding.b`): the
+    # drag is beta xi^p |u|^m (1 + |u| / u0)^(-b), i.e. Weertman well below u0
+    # (m/yr) and scaling as |u|^(m - b) above it. u0 = 0 = Weertman (the Alaska
+    # behaviour). b = None means b = m, the capped law beta xi^p u0^m; this is
+    # NOT glide's own default of b = 0, which is Weertman whatever u0 says.
+    # b > m is rate-weakening above |u| = m u0 / (b - m).
     sliding_u0:  float = 0.0
+    sliding_b:   Optional[float] = None
     # Dimensional effective pressure with a thickness floor (2026-09-28, glide
     # `sliding.N_scale_H` / `N_floor_H`): the drag's effective-pressure factor
     # is N* / (rho_i g N_scale_H) with N* = xi_f rho_i g (H + N_floor_H), xi_f
@@ -1055,6 +1064,13 @@ class GlacierConfig:
     # None = the normalized law (the Alaska behaviour).
     sliding_N_scale_H: Optional[float] = None
     sliding_N_floor_H: float = 100.0
+    # Water pressure as a fraction f of overburden (2026-11-01, glide
+    # `sliding.water_fraction`): p_w = max(p_ocean, f p_i), so N / p_i =
+    # min(xi_f, 1 - f) and the ocean sets N only within 1 - f of flotation.
+    # On land a uniform f only rescales beta; with sliding_N_scale_H (1 - f)
+    # times its f = 0 value the land law is unchanged. 0 = the ocean alone (the
+    # Alaska behaviour).
+    sliding_water_fraction: float = 0.0
 
     # Calving / geometry (glide's signed-flotation model, 2026-09). Every
     # grounded/floating quantity derives from the flotation excess
@@ -1262,6 +1278,11 @@ class GlacierConfig:
     def output_dir(self) -> str:
         """Absolute path to this domain's active experiment directory."""
         return f"{self.base_dir}/{self.results_subdir}"
+
+    @property
+    def sliding_exponent_b(self) -> float:
+        """The drag's b (glide `sliding.b`): `sliding_b`, or m when it is None."""
+        return self.sliding_m if self.sliding_b is None else self.sliding_b
 
     @property
     def B_rate(self) -> float:

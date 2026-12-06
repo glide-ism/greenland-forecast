@@ -8,7 +8,7 @@ from .problem import GlacierProblem, WhitenedParameters
 from .loss import LossTerms, PriorMeans
 from .observations import (
     BedSlopeSpec, BedSpec, DhdtSpec, DivideFluxSpec, DomainData, ExtentSpec,
-    Observation, SnowlineSpec, SurfaceSpec, VelocitySpec,
+    Observation, SnowlineSpec, SurfaceSpec, SurgeVelocityDhdtSpec, VelocitySpec,
     default_observation_specs,
 )
 from .scheduling import build_step_sequence, merge_times
@@ -44,6 +44,7 @@ __all__ = [
     "BedSpec",
     "SnowlineSpec",
     "DhdtSpec",
+    "SurgeVelocityDhdtSpec",
     "DivideFluxSpec",
     "BedSlopeSpec",
     "default_observation_specs",

@@ -329,6 +329,7 @@ class Physics:
         self.rho_i, self.rho_w, self.g = float(cfg.rho_ice), float(cfg.rho_water), float(cfg.gravity)
         self.m, self.u_reg, self.water_drag = float(cfg.sliding_m), float(cfg.u_reg), float(cfg.water_drag)
         self.u0 = float(getattr(cfg, "sliding_u0", 0.0) or 0.0)       # regularized Coulomb transition (m/yr)
+        self.b = float(cfg.sliding_exponent_b)                        # its exponent
         self.tau_c = float(cfg.calving_timescale)
         self.sigmoid_c = float(cfg.sigmoid_c)
         self.bed, self.beta, self.dx = bed.astype("float64"), beta.astype("float64"), float(dx)
@@ -368,13 +369,13 @@ class Physics:
         ub, vb = fr["U_b"][..., 0].astype("float64"), fr["U_b"][..., 1].astype("float64")
         ub2 = ub ** 2 + vb ** 2
         # glide stress.cu: tau_b / (rho_i g) = (beta xi^p K(S) + water_drag) |u_b|, S = |u_b|^2 + u_reg,
-        # K = S^((m-1)/2) (u0 / (sqrt(S) + u0))^m (drag_speed_factor; the Coulomb factor only when
+        # K = S^((m-1)/2) (u0 / (sqrt(S) + u0))^b (drag_speed_factor; the Coulomb factor only when
         # u0 > 0). xi is glide's state.xi: the flotation fraction, times (H + N_floor_H) / N_scale_H
         # under the dimensional effective pressure (compute_flotation_fraction), as stored in the frame.
         S = ub2 + self.u_reg
         K = S ** ((self.m - 1.0) / 2.0)
         if self.u0 > 0.0:
-            K = K * (self.u0 / (np.sqrt(S) + self.u0)) ** self.m
+            K = K * (self.u0 / (np.sqrt(S) + self.u0)) ** self.b
         tau_b = ri * self.g * (self.beta * np.where(xi > 0, xi ** SLIDING_P, 0.0) * K + self.water_drag) * np.sqrt(ub2)
         # licalvf / lifmassbf are non-positive in the request (loss); ligroundf
         # is the flux OF grounded ice across the grounding line, positive

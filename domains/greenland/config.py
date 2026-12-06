@@ -31,7 +31,7 @@ from glacier_inverse.config import (
     PriorComponent, SpectralPriorHyperparams,
 )
 from glacier_inverse.observations import (
-    BedSpec, DhdtSpec, ExtentSpec, SnowlineSpec, SurfaceSpec, VelocitySpec,
+    BedSpec, DhdtSpec, ExtentSpec, LogSpeedSpec, SnowlineSpec, SurfaceSpec, VelocitySpec,
 )
 
 _HERE = Path(__file__).parent
@@ -65,11 +65,13 @@ _CLIMATE_FILES = {
 _GRIDDED_FILE, _YEARLY_FILE = _CLIMATE_FILES[CLIMATE]
 
 
+_WATER_FRACTION = 0.5           # f in p_w = max(p_ocean, f p_i); 0 = v1.1
+
 CONFIG = GlacierConfig(
     base_dir=str(_HERE),
     vti_base_name="greenland",
     gridded_filename=_GRIDDED_FILE,
-    results_subdir=f"inverse_v1.1",
+    results_subdir=f"inverse_v1.1_fw50_logspeed",
     smb_model="enthalpy",
     anomaly_integration="mean_anomaly",
     #anomaly_filename = "temperature_anomaly_flat.nc",
@@ -152,7 +154,7 @@ CONFIG = GlacierConfig(
     climatology_only=False,
 
     n_levels=6,
-    max_level=0,
+    max_level=3,
     max_iters=(20, 50, 200, 200),
 
     init_from_observed_geometry=True,
@@ -177,9 +179,19 @@ CONFIG = GlacierConfig(
     # 1 km/yr with u0 300, x3.7 at 5 km/yr with u0 100), so beta_max may
     # bind at outlets.
     sliding_u0=300.0,             # m/yr; tested 300 and 100. 0 = Weertman
-    sliding_N_scale_H=1000.0,     # e.g. 1000.0 (m): dimensional N* = xi_f rho_i g (H + N_floor_H). None = N / (rho_i g H)
+    #sliding_u0=3000.0,            # m/yr; tested 300 and 100. 0 = Weertman
+    # tau_b = beta xi^p |u|^m (1 + |u| / u0)^(-b), so |u|^(m - b) beyond u0;
+    # b < m keeps a Weertman tail, b = 0 is Weertman, b > m is rate-weakening
+    # above m u0 / (b - m). v1.1 had a scalar u0 300 at b = m on the same
+    # dimensional N (N_scale_H 1000, N_floor_H 100).
+    sliding_b=1.0 / 3.0,
+    # Water pressure p_w = max(p_ocean, f p_i). N_scale_H carries (1 - f) so
+    # that land ice has v1.1's drag for any f (a uniform f only rescales beta
+    # there, library change 19), and f acts on marine ice alone.
+    sliding_water_fraction=_WATER_FRACTION,
+    sliding_N_scale_H=1000.0 * (1.0 - _WATER_FRACTION),  # e.g. 1000.0 (m): dimensional N* = xi_f rho_i g (H + N_floor_H). None = N / (rho_i g H)
     sliding_N_floor_H=100.0,    # m; thin-ice floor of N* (used when sliding_N_scale_H is set)
-    beta_init=4.0,
+    beta_init=3.0,
     mu_log_beta=float(np.log(4.0)),
     # effectively no-slip above this; also forward_standalone.py's BETA_MAX.
     # Without it beta runs away where xi -> 0 (95 at Humboldt) and the
@@ -237,18 +249,18 @@ CONFIG = GlacierConfig(
         # 'front_mask_lia.nc' (preprocessing/make_front_mask_lia.py): the same
         # TermPicks masks from 1972, preceded by the GRISHM Little Ice Age
         # maximum extent through 1900 and a uniform retreat to the 1972 fronts.
-        ),
-        #pin_front=None, pin_front_filename='front_mask_lia.nc'),
+        #),
+        pin_front=None, pin_front_filename='front_mask_lia.nc'),
     # ---- thermomechanical coupling (library change 18): B from glide's
     # enthalpy model instead of A_glen (A_glen then only seeds the spin-up's
     # first momentum solve). Thermal spin-up at the start of every run.
-    thermal=ThermalConfig(nz=9, Q_geo=0.042, weighting="mean",thin_ice_isothermal=True,
-           couple_rheology=False, surface_T='forcing'),
+    thermal=None,#ThermalConfig(nz=9, Q_geo=0.042, weighting="mean",thin_ice_isothermal=True,
+           #couple_rheology=False, surface_T='forcing'),
     # ---- FAS / Vanka settings from the same example, both solvers
     forward_solver=SolverConfig(coarsest_steps=200, pre_steps=10, post_steps=150,
                                 finest_steps=0, relative_tolerance=1e-2,
                                 absolute_tolerance=25.0, report_norms=True,
-                                omega=0.5, momentum_damping=1.0, step_tolerance=1e-6,backtrack=True, backtrack_scales=(1.0,0.5,0.25,0.0),dump_dir='./dump',dump_max=10,cold_start_dt=None),
+                                omega=0.5, momentum_damping=1.0, step_tolerance=1e-6,backtrack=True, backtrack_scales=(1.0,0.5,0.25,0.0),dump_dir='./dump',dump_max=10,cold_start_dt=1.0),
     adjoint_solver=SolverConfig(coarsest_steps=200, pre_steps=10, post_steps=150,
                                 finest_steps=0, relative_tolerance=1e-2,
                                 absolute_tolerance=1e-5, report_norms=True,
@@ -273,7 +285,7 @@ CONFIG = GlacierConfig(
     # in its own long-wavelength field m = Map_mean(z_log_beta_mean), with
     # log_beta_prior back to the 2 km Matern. One summed spectrum made the
     # long modes cap the SGD step for the short ones (user).
-    # log_beta_mean_mode="centered" (the bed_mean pattern, the user's
+    #log_beta_mean_mode="additive" (the bed_mean pattern, the user's
     # better-conditioned form): log beta = mu + Map(z_log_beta) ALONE, the
     # prior is 0.5 |Whiten(log beta - mu - m)|^2 + 0.5 |z_mean|^2, so the data
     # act on z_log_beta only and m follows its smooth part through the prior.
@@ -282,7 +294,7 @@ CONFIG = GlacierConfig(
     # lr at sigma 1 / 200 km). Same model and MAP either way; only the
     # optimizer's geometry differs. lr_z_log_beta_mean is tuned per mode.
     log_beta_mean_prior=PriorHyperparams(sigma=1.0, l=50000, nu=1),
-    log_beta_mean_mode="centered",
+    log_beta_mean_mode="additive",
     pbias_prior=PriorHyperparams(sigma=0.3, l=50000.0, nu=1),
     tbias_prior=PriorHyperparams(sigma=1.0, l=50000.0, nu=1),
     h_atm_prior=PriorHyperparams(sigma=0.2, l=150000.0, nu=1),
@@ -317,6 +329,11 @@ CONFIG = GlacierConfig(
                      surge_biased=False, mask_unobserved=True, nu=3),
         #VelocitySpec(noise=MaternNoise(sigma=50.0, l=10000.0, nugget=50.0), weight=1.0,
         #             surge_biased=False, mask_unobserved=True, nu=1),
+        # 2026-11-02: log-speed companion, 10 % relative error with the same
+        # correlation model; it outweighs the linear term below 5 / 0.1 =
+        # 50 m/yr, which is the slow ice the linear term's 5 m/yr floor cannot see.
+        LogSpeedSpec(noise=MaternNoise(sigma=1.0, l=10000.0, nugget=1.0), weight=1.0,
+                     sigma=0.1, eps=2.0, per_pixel_error=True, mask_unobserved=True, nu=3),
 
         ExtentSpec(weight=1.0, s_H=10.0, sigma_p=0.3,
                    logit_error=MaternNoise(sigma=0.3, l=5000.0),
@@ -387,8 +404,9 @@ CONFIG = GlacierConfig(
         pcg_rtol_adjoint=1e-2),
 
     lr_z_bed=0.025,
+    #lr_z_log_beta=0.1,
     lr_z_log_beta=0.1,
-    lr_z_log_beta_mean=0.1,
+    lr_z_log_beta_mean=0.0005,
     lr_z_pbias=1.0,             # see influence_cap
     lr_z_tbias=1.0,
     lr_z_log_H_atm=1.0,

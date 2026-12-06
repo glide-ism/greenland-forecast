@@ -8,7 +8,7 @@ drag instead of from a field whose meaning changed.
 
   X = xi_f                                 normalized law (sliding_N_scale_H = None)
   X = xi_f (H + N_floor_H) / N_scale_H     floored dimensional N
-  R = (u0 / (|u| + u0))^m                  regularized Coulomb (sliding_u0 > 0), else 1
+  R = (u0 / (|u| + u0))^b                  regularized Coulomb (sliding_u0 > 0), else 1
 
 With the old law (normalized, Weertman: the checkpoints before 2026-09-28)
 and the new one given here, the drag is kept at a reference state -- the
@@ -68,6 +68,7 @@ def main():
     ap.add_argument('--ref-run', default=None, help='forward_standalone output of the same checkpoint (VTI with H and U_b)')
     ap.add_argument('--ref-year', type=float, default=2018.0)
     ap.add_argument('--u0', type=float, default=0.0, help='new sliding_u0 (m/yr); 0 = Weertman')
+    ap.add_argument('--b', type=float, default=None, help='new sliding_b; default the config\'s (None there = m)')
     ap.add_argument('--n-scale', type=float, default=None, help='new sliding_N_scale_H (m); omit for the normalized law')
     ap.add_argument('--n-floor', type=float, default=100.0, help='new sliding_N_floor_H (m)')
     ap.add_argument('--min-H', type=float, default=10.0, help='cells thinner than this in the reference keep their beta')
@@ -109,13 +110,14 @@ def main():
         ub = cp.sqrt(cp.asarray(fr['U_b'][..., 0]) ** 2 + cp.asarray(fr['U_b'][..., 1]) ** 2 + float(cfg.u_reg))
     if H.shape != log_beta.shape:
         raise SystemExit(f'reference frame {H.shape} does not match the checkpoint grid {log_beta.shape}')
-    p, m = 1.0, float(cfg.sliding_m)                           # glide's sliding.p is 1 (not configured)
+    p = 1.0                                                    # glide's sliding.p is 1 (not configured)
+    b = float(cfg.sliding_exponent_b if a.b is None else a.b)
 
     delta = cp.zeros_like(log_beta)
     if a.n_scale:
         delta += p * cp.log(a.n_scale / (cp.maximum(H, 0.0) + a.n_floor))
     if a.u0 > 0:
-        delta -= m * cp.log(a.u0 / (ub + a.u0))
+        delta -= b * cp.log(a.u0 / (ub + a.u0))
     ice = H > a.min_H
     delta = cp.where(ice, delta, 0.0)
     log_beta_new = log_beta + delta
@@ -134,7 +136,7 @@ def main():
         print(f'beta > beta_max ({bmax:g}) on {int((beta_new[ice] > bmax).sum())} ice cells '
               f'(was {int((cp.exp(log_beta)[ice] > bmax).sum())}); the inversion clamps them')
     d['log_beta'] = torch.as_tensor(z_new, device=d['log_beta'].device, dtype=d['log_beta'].dtype)
-    d['converted_sliding_law'] = dict(u0=a.u0, n_scale=a.n_scale, n_floor=a.n_floor, ref_run=str(a.ref_run),
+    d['converted_sliding_law'] = dict(u0=a.u0, b=b, n_scale=a.n_scale, n_floor=a.n_floor, ref_run=str(a.ref_run),
                                       ref_year=a.ref_year, source=str(a.checkpoint), old_prior=a.old_prior,
                                       new_prior=repr(cfg.log_beta_prior))
     torch.save(d, a.out)
